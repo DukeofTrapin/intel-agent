@@ -1,0 +1,226 @@
+#!/bin/bash
+
+# Intel Mac Auto-Agent v2
+# With hysteresis to prevent rapid mode switching
+
+LOGFILE="$HOME/.openclaw/logs/intel-agent.log"
+PIDFILE="$HOME/.openclaw/intel-agent.pid"
+STATEFILE="$HOME/.openclaw/intel-agent.state"
+
+# Thresholds with hysteresis
+# Switch to LOW when above HOT_THRESHOLD
+# Switch to HIGH when below COOL_THRESHOLD
+# Gap prevents rapid switching when hovering around a single temp
+HOT_THRESHOLD=82
+COOL_THRESHOLD=62
+CHECK_INTERVAL=20
+
+mkdir -p "$(dirname "$LOGFILE")"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOGFILE"
+    echo "$1"
+}
+
+get_temp() {
+    sudo powermetrics --samplers smc -n 1 -i 500 2>/dev/null | grep "CPU die temperature" | grep -oE '[0-9]+\.[0-9]+'
+}
+
+get_fan() {
+    sudo powermetrics --samplers smc -n 1 -i 500 2>/dev/null | grep "Fan:" | grep -oE '[0-9]+\.[0-9]+'
+}
+
+get_power_mode() {
+    pmset -g | grep "lowpowermode" | awk '{print $2}'
+}
+
+set_low_power() {
+    sudo pmset -a lowpowermode 1
+    echo "low" > "$STATEFILE"
+    log "⚡ Switched to LOW POWER mode"
+    osascript -e "display notification \"CPU at $1°C - Throttling\" with title \"🔥 Intel Agent: Cooling Down\"" 2>/dev/null
+}
+
+set_high_power() {
+    sudo pmset -a lowpowermode 0
+    echo "high" > "$STATEFILE"
+    log "🚀 Switched to HIGH PERFORMANCE mode"
+    osascript -e "display notification \"CPU at $1°C - Full Speed\" with title \"❄️ Intel Agent: Cool Enough\"" 2>/dev/null
+}
+
+get_top_hog() {
+    ps aux | sort -nrk 3,3 | head -2 | tail -1 | awk '{print $11 " (" $3 "%)"}'
+}
+
+get_last_switch() {
+    if [ -f "$STATEFILE" ]; then
+        cat "$STATEFILE"
+    else
+        echo "unknown"
+    fi
+}
+
+status() {
+    temp=$(get_temp)
+    fan=$(get_fan)
+    mode=$(get_power_mode)
+    hog=$(get_top_hog)
+    last=$(get_last_switch)
+    
+    if [ "$mode" = "1" ]; then
+        mode_str="🔋 LOW"
+    else
+        mode_str="🚀 HIGH"
+    fi
+    
+    if (( $(echo "$temp > $HOT_THRESHOLD" | bc -l) )); then
+        temp_str="🔴 ${temp}°C"
+    elif (( $(echo "$temp > 70" | bc -l) )); then
+        temp_str="🟡 ${temp}°C"
+    else
+        temp_str="🟢 ${temp}°C"
+    fi
+    
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "🤖 Intel Mac Agent v2"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "🌡️  Temp: $temp_str"
+    echo "💨 Fan: ${fan} RPM"
+    echo "⚡ Mode: $mode_str"
+    echo "📊 Top: $hog"
+    echo ""
+    echo "⚙️  Thresholds:"
+    echo "   Hot: >${HOT_THRESHOLD}°C → Low Power"
+    echo "   Cool: <${COOL_THRESHOLD}°C → High Performance"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    
+    if [ -f "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE")
+        if ps -p $pid > /dev/null 2>&1; then
+            echo "🟢 Agent running (PID: $pid)"
+        else
+            echo "🔴 Agent not running"
+        fi
+    else
+        echo "🔴 Agent not running"
+    fi
+}
+
+daemon() {
+    if [ -f "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE")
+        if ps -p $pid > /dev/null 2>&1; then
+            echo "Agent already running (PID: $pid)"
+            exit 1
+        fi
+    fi
+    
+    log "🤖 Intel Agent v2 starting"
+    log "   Thresholds: hot>${HOT_THRESHOLD}°C, cool<${COOL_THRESHOLD}°C"
+    log "   Interval: ${CHECK_INTERVAL}s"
+    echo $$ > "$PIDFILE"
+    
+    # Initialize state
+    mode=$(get_power_mode)
+    if [ "$mode" = "1" ]; then
+        echo "low" > "$STATEFILE"
+    else
+        echo "high" > "$STATEFILE"
+    fi
+    
+    while true; do
+        temp=$(get_temp)
+        mode=$(get_power_mode)
+        
+        # Hysteresis logic:
+        # Only switch to LOW if above HOT threshold
+        # Only switch to HIGH if below COOL threshold
+        # This creates a "dead zone" between 62-82°C where no switching happens
+        
+        if (( $(echo "$temp > $HOT_THRESHOLD" | bc -l) )); then
+            if [ "$mode" = "0" ]; then
+                set_low_power "$temp"
+            else
+                log "🔥 HOT: ${temp}°C (already in low power)"
+            fi
+        elif (( $(echo "$temp < $COOL_THRESHOLD" | bc -l) )); then
+            if [ "$mode" = "1" ]; then
+                set_high_power "$temp"
+            else
+                log "❄️ COOL: ${temp}°C (already in high performance)"
+            fi
+        else
+            # In the hysteresis zone - no switching
+            mode_name=$([ "$mode" = "1" ] && echo "low" || echo "high")
+            log "🟡 STABLE: ${temp}°C (${mode_name} power, no change needed)"
+        fi
+        
+        sleep $CHECK_INTERVAL
+    done
+}
+
+start() {
+    echo "🤖 Starting Intel Agent v2..."
+    nohup "$0" daemon > /dev/null 2>&1 &
+    sleep 2
+    if [ -f "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE")
+        if ps -p $pid > /dev/null 2>&1; then
+            echo "✅ Agent started (PID: $pid)"
+            echo ""
+            echo "📋 Commands:"
+            echo "   intel-agent status  - Check status"
+            echo "   intel-agent logs    - View logs"
+            echo "   intel-agent stop    - Stop agent"
+        else
+            echo "❌ Agent failed to start"
+            rm "$PIDFILE" 2>/dev/null
+        fi
+    else
+        echo "❌ Failed to start agent"
+    fi
+}
+
+stop() {
+    if [ -f "$PIDFILE" ]; then
+        pid=$(cat "$PIDFILE")
+        if ps -p $pid > /dev/null 2>&1; then
+            kill $pid
+            rm "$PIDFILE"
+            log "🛑 Agent stopped"
+            echo "✅ Agent stopped"
+        else
+            rm "$PIDFILE"
+            echo "Agent was not running"
+        fi
+    else
+        echo "Agent is not running"
+    fi
+}
+
+logs() {
+    if [ -f "$LOGFILE" ]; then
+        tail -${1:-20} "$LOGFILE"
+    else
+        echo "No logs yet"
+    fi
+}
+
+case "${1:-status}" in
+    status) status ;;
+    start) start ;;
+    stop) stop ;;
+    restart) stop; sleep 1; start ;;
+    daemon) daemon ;;
+    logs) logs "$2" ;;
+    *)
+        echo "Usage: intel-agent [status|start|stop|restart|logs]"
+        echo ""
+        echo "Commands:"
+        echo "  status   Show current status"
+        echo "  start    Start background agent"
+        echo "  stop     Stop background agent"
+        echo "  restart  Restart agent"
+        echo "  logs     Show recent logs (logs 50 for last 50)"
+        ;;
+esac

@@ -1,0 +1,7 @@
+{
+  "name": "intel-agent",
+  "version": "2.0.0",
+  "description": "Auto-cooling agent for Intel Macs with hysteresis",
+  "author": "DukeofTrapin",
+  "license": "MIT"
+}
